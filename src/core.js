@@ -199,6 +199,27 @@ export class PaintCore {
     check(background === 'transparent' && colorSpace === 'srgb', 'INVALID_INPUT', 'Use transparent / srgb');
     this.#doc = { documentId, revision: 0, width, height, mode, background, colorSpace, layers: [] };
   }
+  // Import one unassociated RGBA layer without turning each pixel into a command.
+  static fromRaster({ width, height, data }, documentId) {
+    const core = new PaintCore({ width, height, documentId });
+    check(data instanceof Uint8ClampedArray && data.length === width * height * 4,
+      'INVALID_RASTER', 'Expected width × height × 4 RGBA bytes');
+    core.#doc.layers.push({ id: 'ink', name: 'PNG', visible: true, locked: false, opacity: 1, data: data.slice() });
+    return core;
+  }
+  readLayer(id) {
+    const layer = this.#doc.layers.find(l => l.id === id);
+    check(layer, 'LAYER_NOT_FOUND', 'Layer not found');
+    return { width: this.#doc.width, height: this.#doc.height, data: layer.data.slice() };
+  }
+  previewBatch({ documentId, expectedRevision, commands }) {
+    this.assertContext({ documentId, expectedRevision });
+    // applyBatch writes to a private copy. Never touch the live history or receipts.
+    const preview = new PaintCore();
+    preview.#doc = this.#doc;
+    preview.applyBatch({ documentId, expectedRevision, commands, batchId: 'preview' });
+    return preview.composite();
+  }
   getState() {
     return { ...this.#doc, layers: this.#doc.layers.map(({ data, ...l }) => ({ ...l })),
       canUndo: this.#undo.length > 0, canRedo: this.#redo.length > 0, githubStored: false };

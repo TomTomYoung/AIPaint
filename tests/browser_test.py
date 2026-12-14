@@ -269,5 +269,142 @@ class BrowserTests(unittest.TestCase):
         self.assertGreater(abs(moved[1]), .4)
         self.assertAlmostEqual(moved[1] / .5, round(moved[1] / .5), places=6)
 
+    def test_15_touch_layout_and_sample_navigation(self):
+        page = self.browser.new_page(viewport={'width':375,'height':755}, has_touch=True, is_mobile=True)
+        self.addCleanup(page.context.close)
+        restrict_network(page.context, self.origin)
+        page.on('pageerror', lambda e: self.errors.append(str(e)))
+        page.goto(self.origin + '/AIPaint/?sample=cat')
+        page.wait_for_selector('#layers .layer')
+        self.assertEqual(page.locator('#layers .layer').count(), 4)
+        for width, height in [(375,755), (320,568), (390,844), (780,844), (1024,740)]:
+            page.set_viewport_size({'width':width,'height':height})
+            wait_for_condition(page, """() => {
+              const c = document.querySelector('#canvas').getBoundingClientRect();
+              const area = document.querySelector('#area').getBoundingClientRect();
+              return c.top >= area.top && c.bottom <= area.bottom && c.bottom <= innerHeight &&
+                c.left >= area.left && c.right <= area.right && document.documentElement.scrollWidth <= innerWidth;
+            }""")
+        page.set_viewport_size({'width':375,'height':755})
+        page.tap('#bottle')
+        self.assertEqual(page.locator('#layers .layer').count(), 3)
+        self.assertLessEqual(page.evaluate('window.scrollY'), 1)
+        page.tap('#active-name')
+        page.get_by_role('button', name='薬液', exact=True).tap()
+        page.tap('#to-canvas')
+        page.tap('[data-tool="brush"]')
+        page.tap('#canvas', position={'x':5,'y':5})
+        self.assertEqual(page.evaluate('paintAgent.getState().revision'), 2)
+        page.tap('#undo')
+        self.assertEqual(page.evaluate('paintAgent.getState().canRedo'), True)
+
+    def test_16_recolor_one_layer_then_eyedrop_and_restore(self):
+        page = self.page
+        page.click('#cat')
+        def pixels(layer):
+            return page.evaluate('id => Array.from(paintAgent.readLayer(id).data)', layer)
+        old = pixels('scarf')
+        cat = pixels('cat')
+        pos = (24 * 40 + 15) * 4
+        self.assertEqual(old[pos:pos+4], [240,105,63,255])
+        page.click('[data-tool="replace"]')
+        page.click('[data-color="#4dbb83"]')
+        box = page.locator('#canvas').bounding_box()
+        move = dict(x=box['x'] + 15.5*box['width']/40, y=box['y'] + 24.5*box['height']/40)
+        page.mouse.click(**move)
+        changed = pixels('scarf')
+        for n in range(0,len(old),4):
+            expected = [77,187,131,255] if old[n:n+4] == [240,105,63,255] else old[n:n+4]
+            self.assertEqual(changed[n:n+4],expected)
+        self.assertEqual(cat, pixels('cat'))
+        page.click('#undo')
+        self.assertEqual(pixels('scarf'),old)
+        page.click('#redo')
+        page.click('[data-color="#ffffff"]')
+        page.click('[data-tool="pick"]')
+        page.mouse.click(**move)
+        self.assertEqual(page.input_value('#color'), '#4dbb83')
+        self.assertEqual(page.locator('[data-tool="replace"]').get_attribute('aria-pressed'),'true')
+        wait_for_condition(page, "() => localStorage.getItem('aipaint-project-v0.1') !== null")
+        saved = page.evaluate("localStorage.getItem('aipaint-project-v0.1')")
+        page.goto(self.origin + '/AIPaint/?sample=bottle')
+        page.wait_for_selector('#resume')
+        page.wait_for_timeout(450)
+        self.assertEqual(page.evaluate("localStorage.getItem('aipaint-project-v0.1')"),saved)
+        page.click('#resume')
+        self.assertEqual(pixels('scarf'),changed)
+
+    def test_17_png_roundtrip_scale_and_rejected_import(self):
+        page = self.page
+        page.click('#files')
+        page.click('[data-side="16"]')
+        page.fill('#height','8')
+        page.click('#new-document')
+        self.assertEqual((self.state()['width'], self.state()['height']), (16,8))
+        page.click('#grid')
+        page.click('#canvas',position={'x':1,'y':1})
+        page.select_option('#scale','4')
+        with page.expect_download() as info:
+            page.click('#save-png')
+        png = info.value.path().read_bytes()
+        self.assertEqual(int.from_bytes(png[16:20],'big'),64)
+        self.assertEqual(int.from_bytes(png[20:24],'big'),32)
+        page.click('#files')
+        before = self.state()
+        def load(data):
+            page.set_input_files('#open-project', {'name':'test.png','mimeType':'image/png','buffer':data})
+        load(png[:16]+(1025).to_bytes(4,'big')+png[20:])
+        page.wait_for_selector('#file-error:not(:empty)')
+        self.assertEqual(self.state(),before)
+        load(png)
+        page.wait_for_selector('#file-panel',state='hidden')
+        self.assertEqual(self.state()['width'],64)
+        self.assertEqual(self.state()['height'],32)
+        self.assertEqual(page.evaluate("""() => {
+          const d = paintAgent.composite().data;
+          return Array.from(d).filter((v,i) => i%4 === 3 && v).length;
+        }"""),16)
+        self.assertEqual(page.evaluate('Array.from(paintAgent.composite().data.slice(0,4))'), [36,87,73,255])
+        self.assertEqual(page.evaluate('paintAgent.composite().data[4*4+3]'),0)
+
+    def test_18_pan_and_hidden_layer_do_not_draw(self):
+        page = self.page
+        page.select_option('#zoom','16')
+        page.click('#pan')
+        before = page.eval_on_selector('#area','el => el.scrollLeft')
+        r = page.locator('#area').bounding_box()
+        x,y = r['x']+170, r['y']+150
+        page.mouse.move(x,y)
+        page.mouse.down()
+        page.mouse.move(x-100,y-50,steps=4)
+        page.mouse.up()
+        self.assertGreater(page.eval_on_selector('#area','el => el.scrollLeft'),before)
+        self.assertEqual(self.state()['revision'],1)
+        page.select_option('#zoom','fit')
+        self.assertTrue(page.is_disabled('#pan'))
+        page.locator('#layers input').first.uncheck()
+        page.click('#canvas')
+        self.assertEqual(self.state()['revision'],2)
+        self.assertIn('HIDDEN_LAYER',page.inner_text('#status'))
+        self.assertFalse(page.evaluate("paintAgent.readLayer('ink').data.some(Boolean)"))
+
+    def test_19_copy_one_stroke_to_json_without_redrawing(self):
+        page = self.page
+        page.click('#canvas')
+        current = self.state()
+        page.click('#last-command')
+        commands = json.loads(page.input_value('#commands'))
+        self.assertEqual(self.state(),current)
+        self.assertEqual(commands[0]['type'],'brush.stroke')
+        commands[0]['points'] = [{'x':0,'y':0}]
+        commands[0]['color'] = '#D42665FF'
+        page.fill('#commands', json.dumps(commands))
+        page.click('#apply-json')
+        self.assertEqual(page.evaluate('Array.from(paintAgent.composite().data.slice(0,4))'),[212,38,101,255])
+        page.click('#undo')
+        self.assertEqual(page.evaluate('paintAgent.composite().data[3]'),0)
+        page.click('#cat')
+        self.assertTrue(page.is_disabled('#last-command'))
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
