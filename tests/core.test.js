@@ -45,3 +45,59 @@ test('invalid mode, size, color and layer count are guarded', () => { fails(() =
 test('work budget is checked before expensive operations', () => { const c = make(); fails(() => run(c, [add, { type: 'brush.stroke', layerId: 'ink', size: 64, color: '#FFFFFFFF', points: [{ x: -4096, y: -4096 }, { x: 4096, y: 4096 }] }]), 'RESOURCE_LIMIT'); });
 test('history is bounded', () => { const c = make(); run(c, [add]); for (let i = 0; i < 60; i++) run(c, [dot()]); let n = 0; while (c.getState().canUndo) { c.undo({ documentId: 'test', expectedRevision: c.getState().revision }); n++; } assert.equal(n, LIMITS.historyEntries); });
 test('job replay is deterministic and checks dimensions / colors', () => { const j = JSON.parse(fs.readFileSync(new URL('../examples/slime.json', import.meta.url))); const a = executeJob(j), b = executeJob(j); assert.deepEqual(a.core.composite(), b.core.composite()); assert.equal(a.checks.passed, true); fails(() => executeJob({ ...j, checks: { ...j.checks, maxOpaqueColors: 1 } }), 'CHECK_FAILED'); fails(() => executeJob({ ...j, rendererProfile: 'latest-remote-code' }), 'UNSUPPORTED_PROFILE'); });
+
+test('preview uses the current revision and does not create history or receipts', () => {
+  const core = make();
+  run(core, [add]);
+  const input = { documentId:'test', expectedRevision:1, batchId:'preview',
+    commands:[{ type:'pixel.set', layerId:'ink', x:0, y:0, color:'#f01b28ff' }] };
+  const before = core.exportProject();
+  const preview = core.previewBatch(input);
+  assert.equal(preview.data[0], 240);
+  assert.deepEqual(core.exportProject(), before);
+  assert.equal(core.applyBatch(input).replayed, false);
+  assert.deepEqual(core.composite(), preview);
+  assert.throws(() => core.previewBatch(input), {code:'REVISION_CONFLICT'});
+});
+
+test('RGBA import and layer reads own their bytes, including transparent pixels', () => {
+  const data = new Uint8ClampedArray([20, 100, 240, 128, 0, 0, 0, 0]);
+  const raster = {width:2, height:1, data};
+  const c = PaintCore.fromRaster(raster, 'image');
+  const copy = c.readLayer('ink');
+  assert.deepEqual(copy, raster);
+  copy.data[1] = 0; data[3] = 255;
+  assert.deepEqual([...c.readLayer('ink').data], [20,100,240,128,0,0,0,0]);
+  assert.deepEqual(PaintCore.fromProject(c.exportProject()).readLayer('ink'), c.readLayer('ink'));
+  assert.throws(() => PaintCore.fromRaster({...raster, width:3}, 'invalid'), {code:'INVALID_RASTER'});
+  assert.throws(() => c.readLayer('missing'), {code:'LAYER_NOT_FOUND'});
+});
+
+test('night cat and bottle samples are deterministic, editable paint jobs', async () => {
+  const { nightCat, bottle } = await import('../src/samples.js');
+  for (const [sample, side, layers] of [[nightCat,40,4], [bottle,24,3]]) {
+    const {core} = executeJob(sample());
+    assert.equal(core.getState().width, side);
+    assert.equal(core.getState().layers.length, layers);
+    assert.deepEqual(core.exportProject(), executeJob(sample()).core.exportProject());
+    for (const layer of core.getState().layers) {
+      assert.ok(core.readLayer(layer.id).data.some(v => v));
+    }
+  }
+});
+
+test('only the three known scarf regions and palette options can initialize an edit', async () => {
+  const { nightCat, scarfCommand } = await import('../src/samples.js');
+  for (const [patch, fill, replace] of [['neck',19,28],['tip',9,28],['stripe',2,8]]) {
+    for (const [method, count] of [['fill',fill],['replace',replace]]) {
+      const {core} = executeJob(nightCat());
+      const command = scarfCommand(new URLSearchParams({method,patch,color:'mint'}));
+      core.applyBatch({documentId:'night-cat',expectedRevision:1,batchId:'edit',commands:[command]});
+      const data = core.readLayer('scarf').data;
+      assert.equal(data.filter((v,i) => i % 4 === 0 && v === 77).length, count);
+    }
+  }
+  for (const bad of ['method=other&patch=neck&color=mint','method=fill&patch=x&color=sky','method=fill&patch=neck&color=constructor']) {
+    assert.equal(scarfCommand(new URLSearchParams(bad)), null);
+  }
+});

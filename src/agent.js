@@ -75,6 +75,12 @@ export function createAgent(onChange = () => {}) {
       object(input, ['bundle', 'replace', 'expectedDocumentId', 'expectedRevision']); replacement(input);
       return install(PaintCore.fromProject(input.bundle, newId('doc')));
     },
+    openRaster(input) {
+      object(input, ['raster', 'replace', 'expectedDocumentId', 'expectedRevision']); replacement(input);
+      return install(PaintCore.fromRaster(input.raster, newId('doc')));
+    },
+    readLayer: id => core.readLayer(id),
+    previewBatch: input => core.previewBatch(input),
     applyBatch: input => notify(core.applyBatch(input)),
     undo: input => notify(core.undo(input)),
     redo: input => notify(core.redo(input)),
